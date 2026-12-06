@@ -1,0 +1,307 @@
+name: Build and Push Docker Images
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  schedule:
+    # Run nightly at 03:23 UTC
+    - cron: "23 3 * * *"
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: wadey/gluetun-patched
+  BASE_IMAGE_REPO: ghcr.io/qdm12/gluetun
+  GLUETUN_REPO: https://github.com/passteque/gluetun.git
+
+jobs:
+  check:
+    name: Check for updates
+    runs-on: ubuntu-latest
+    permissions:
+      packages: read
+    outputs:
+      should_build: ${{ steps.compare.outputs.should_build }}
+      base_digest: ${{ steps.compare.outputs.base_digest }}
+      tags: ${{ steps.compare.outputs.tags }}
+      matrix: ${{ steps.compare.outputs.matrix }}
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        if: github.event_name == 'schedule'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Check base image, Gluetun ref, and patch for each combo
+        id: compare
+        run: |
+          set -euo pipefail
+
+          # Resolve the multi-arch manifest list digest of the upstream base image
+          MANIFEST_TMP=$(mktemp)
+          skopeo inspect --raw "docker://${BASE_IMAGE_REPO}:latest" > "$MANIFEST_TMP"
+          UPSTREAM_BASE_DIGEST="sha256:$(sha256sum "$MANIFEST_TMP" | awk '{print $1}')"
+          rm -f "$MANIFEST_TMP"
+          echo "Upstream ${BASE_IMAGE_REPO}:latest index digest: ${UPSTREAM_BASE_DIGEST}"
+          echo "base_digest=${UPSTREAM_BASE_DIGEST}" >> "$GITHUB_OUTPUT"
+
+          COMBOS='[
+            {
+              "tag": "pia-portforward-hostname-tls",
+              "gluetun_ref": "master",
+              "patch_url": "https://github.com/passteque/gluetun/pull/3579.diff"
+            }
+          ]'
+
+          PLATFORMS='[
+            {"platform": "linux/amd64", "arch": "amd64", "runner": "ubuntu-latest"},
+            {"platform": "linux/arm64", "arch": "arm64", "runner": "ubuntu-24.04-arm"}
+          ]'
+
+          resolve_ref_sha() {
+            local ref="$1"
+            local ls_out sha
+            ls_out=$(git ls-remote "${GLUETUN_REPO}" \
+              "refs/heads/${ref}" "refs/tags/${ref}" "refs/tags/${ref}^{}")
+            # Prefer peeled commit SHA for annotated tags; fall back to branch/lightweight tag SHA
+            sha=$(awk -v r="refs/tags/${ref}^{}" '$2 == r { print $1; exit }' <<< "$ls_out")
+            if [ -z "$sha" ]; then
+              sha=$(awk 'NR == 1 { print $1 }' <<< "$ls_out")
+            fi
+            if [ -z "$sha" ]; then
+              echo "ERROR: Could not resolve ref '${ref}' in ${GLUETUN_REPO}" >&2
+              return 1
+            fi
+            echo "$sha"
+          }
+
+          TAGS_TO_BUILD='[]'
+          MATRIX_ITEMS='[]'
+
+          while IFS= read -r combo; do
+            TAG=$(jq -r '.tag' <<< "$combo")
+            REF=$(jq -r '.gluetun_ref' <<< "$combo")
+            PATCH_URL=$(jq -r '.patch_url' <<< "$combo")
+
+            REF_SHA=$(resolve_ref_sha "$REF")
+
+            PATCH_TMP=$(mktemp)
+            curl -fsSL --retry 3 --retry-delay 2 "$PATCH_URL" -o "$PATCH_TMP"
+            if [ ! -s "$PATCH_TMP" ]; then
+              echo "ERROR: Downloaded patch from ${PATCH_URL} is empty" >&2
+              rm -f "$PATCH_TMP"
+              exit 1
+            fi
+            PATCH_SHA256=$(sha256sum "$PATCH_TMP" | awk '{print $1}')
+            rm -f "$PATCH_TMP"
+
+            echo "::group::Check ${TAG}"
+            echo "  base_digest:  ${UPSTREAM_BASE_DIGEST}"
+            echo "  gluetun_ref:  ${REF} (${REF_SHA})"
+            echo "  patch_url:    ${PATCH_URL}"
+            echo "  patch_sha256: ${PATCH_SHA256}"
+
+            NEEDS_BUILD=false
+            if [ "${{ github.event_name }}" != "schedule" ]; then
+              echo "  -> Event is '${{ github.event_name }}'; forcing build."
+              NEEDS_BUILD=true
+            else
+              for ARCH in amd64 arm64; do
+                INSPECT_JSON=$(skopeo inspect --override-os linux --override-arch "${ARCH}" \
+                  --authfile "${HOME}/.docker/config.json" \
+                  "docker://${REGISTRY}/${IMAGE_NAME}:${TAG}" 2>/dev/null || echo "{}")
+
+                BUILT_BASE=$(jq -r '.Labels["org.opencontainers.image.base.digest"] // ""' <<< "$INSPECT_JSON")
+                BUILT_REF_SHA=$(jq -r '.Labels["io.github.wadey.gluetun.ref.sha"] // ""' <<< "$INSPECT_JSON")
+                BUILT_PATCH_SHA=$(jq -r '.Labels["io.github.wadey.gluetun.patch.sha256"] // ""' <<< "$INSPECT_JSON")
+
+                echo "  [${ARCH}] built base:      ${BUILT_BASE:-<none>}"
+                echo "  [${ARCH}] built ref sha:   ${BUILT_REF_SHA:-<none>}"
+                echo "  [${ARCH}] built patch sha: ${BUILT_PATCH_SHA:-<none>}"
+
+                if [ "$UPSTREAM_BASE_DIGEST" != "$BUILT_BASE" ]; then
+                  echo "  -> [${ARCH}] Base image digest changed or arch missing."
+                  NEEDS_BUILD=true
+                fi
+                if [ "$REF_SHA" != "$BUILT_REF_SHA" ]; then
+                  echo "  -> [${ARCH}] Gluetun ref SHA changed."
+                  NEEDS_BUILD=true
+                fi
+                if [ "$PATCH_SHA256" != "$BUILT_PATCH_SHA" ]; then
+                  echo "  -> [${ARCH}] Patch SHA256 changed."
+                  NEEDS_BUILD=true
+                fi
+              done
+
+              if [ "$NEEDS_BUILD" = "false" ]; then
+                echo "  -> Up to date on all architectures; skipping."
+              fi
+            fi
+            echo "::endgroup::"
+
+            if [ "$NEEDS_BUILD" = "true" ]; then
+              TAGS_TO_BUILD=$(jq -c --arg tag "$TAG" '. + [$tag]' <<< "$TAGS_TO_BUILD")
+              MATRIX_ITEMS=$(jq -c \
+                --arg tag "$TAG" \
+                --arg gluetun_ref "$REF" \
+                --arg gluetun_sha "$REF_SHA" \
+                --arg patch_url "$PATCH_URL" \
+                --arg patch_sha256 "$PATCH_SHA256" \
+                --argjson platforms "$PLATFORMS" \
+                '. + ($platforms | map(. + {
+                  tag: $tag,
+                  gluetun_ref: $gluetun_ref,
+                  gluetun_sha: $gluetun_sha,
+                  patch_url: $patch_url,
+                  patch_sha256: $patch_sha256
+                }))' <<< "$MATRIX_ITEMS")
+            fi
+          done < <(jq -c '.[]' <<< "$COMBOS")
+
+          COUNT=$(jq 'length' <<< "$MATRIX_ITEMS")
+          echo "tags=${TAGS_TO_BUILD}" >> "$GITHUB_OUTPUT"
+          if [ "$COUNT" -gt 0 ]; then
+            MATRIX_JSON=$(jq -c --argjson include "$MATRIX_ITEMS" '{include: $include}' <<< '{}')
+            echo "should_build=true" >> "$GITHUB_OUTPUT"
+            echo "matrix=${MATRIX_JSON}" >> "$GITHUB_OUTPUT"
+          else
+            echo "should_build=false" >> "$GITHUB_OUTPUT"
+            echo 'matrix={"include":[]}' >> "$GITHUB_OUTPUT"
+          fi
+
+  build:
+    name: Build ${{ matrix.tag }} (${{ matrix.arch }})
+    needs: check
+    if: needs.check.outputs.should_build == 'true'
+    runs-on: ${{ matrix.runner }}
+    permissions:
+      contents: read
+      packages: write
+
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJson(needs.check.outputs.matrix) }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v7
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@v6
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=raw,value=${{ matrix.tag }}
+
+      - name: Build and push by digest
+        id: build
+        uses: docker/build-push-action@v7
+        with:
+          context: .
+          pull: true
+          platforms: ${{ matrix.platform }}
+          labels: |
+            ${{ steps.meta.outputs.labels }}
+            org.opencontainers.image.base.name=${{ env.BASE_IMAGE_REPO }}:latest
+            org.opencontainers.image.base.digest=${{ needs.check.outputs.base_digest }}
+            io.github.wadey.gluetun.ref=${{ matrix.gluetun_ref }}
+            io.github.wadey.gluetun.ref.sha=${{ matrix.gluetun_sha }}
+            io.github.wadey.gluetun.patch.url=${{ matrix.patch_url }}
+            io.github.wadey.gluetun.patch.sha256=${{ matrix.patch_sha256 }}
+          build-args: |
+            BASE_IMAGE=${{ env.BASE_IMAGE_REPO }}@${{ needs.check.outputs.base_digest }}
+            GLUETUN_REF=${{ matrix.gluetun_ref }}
+            PATCH_URL=${{ matrix.patch_url }}
+          outputs: type=image,name=${{ env.REGISTRY }}/${{ env.IMAGE_NAME }},push-by-digest=true,name-canonical=true,push=${{ github.event_name != 'pull_request' }}
+
+      - name: Export image digest
+        if: github.event_name != 'pull_request'
+        run: |
+          mkdir -p "${{ runner.temp }}/digests/${{ matrix.tag }}"
+          printf '%s\n' "${{ steps.build.outputs.digest }}" > "${{ runner.temp }}/digests/${{ matrix.tag }}/${{ matrix.arch }}"
+
+      - name: Upload digest artifact
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v7
+        with:
+          name: digest-${{ matrix.tag }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/digests
+          if-no-files-found: error
+          retention-days: 1
+
+  merge:
+    name: Merge multi-arch manifests
+    needs: [check, build]
+    if: always() && needs.check.outputs.should_build == 'true' && github.event_name != 'pull_request' && needs.build.result != 'cancelled'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Log in to GitHub Container Registry
+        uses: docker/login-action@v4
+        with:
+          registry: ${{ env.REGISTRY }}
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v4
+
+      - name: Download digest artifacts
+        uses: actions/download-artifact@v8
+        with:
+          path: ${{ runner.temp }}/digests
+          pattern: digest-*
+          merge-multiple: true
+
+      - name: Create and push multi-arch manifests
+        env:
+          TAGS_JSON: ${{ needs.check.outputs.tags }}
+        run: |
+          set -euo pipefail
+
+          DIGEST_DIR="${{ runner.temp }}/digests"
+          IMAGE="${REGISTRY}/${IMAGE_NAME}"
+
+          while IFS= read -r TAG; do
+            AMD64_FILE="${DIGEST_DIR}/${TAG}/amd64"
+            ARM64_FILE="${DIGEST_DIR}/${TAG}/arm64"
+
+            if [ ! -f "$AMD64_FILE" ] || [ ! -f "$ARM64_FILE" ]; then
+              echo "::warning::Skipping manifest merge for ${TAG}: one or more platform builds did not succeed."
+              continue
+            fi
+
+            AMD64_DIGEST=$(cat "$AMD64_FILE")
+            ARM64_DIGEST=$(cat "$ARM64_FILE")
+            echo "Merging ${IMAGE}:${TAG} -> amd64=${AMD64_DIGEST}, arm64=${ARM64_DIGEST}"
+
+            docker buildx imagetools create \
+              -t "${IMAGE}:${TAG}" \
+              --annotation "index:org.opencontainers.image.source=https://github.com/${{ github.repository }}" \
+              "${IMAGE}@${AMD64_DIGEST}" \
+              "${IMAGE}@${ARM64_DIGEST}"
+
+            docker buildx imagetools inspect "${IMAGE}:${TAG}"
+          done < <(jq -r '.[]' <<< "$TAGS_JSON")
