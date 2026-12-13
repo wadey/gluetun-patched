@@ -7,9 +7,9 @@ on:
   pull_request:
     branches:
       - main
-  schedule:
-    # Run nightly at 03:23 UTC
-    - cron: "23 3 * * *"
+  #schedule:
+  #  # Run nightly at 03:23 UTC
+  #  - cron: "23 3 * * *"
   workflow_dispatch:
 
 env:
